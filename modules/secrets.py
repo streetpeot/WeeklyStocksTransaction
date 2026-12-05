@@ -1,4 +1,4 @@
-"""시크릿 해석 — KIS·AI 키는 macOS 키체인에서만 읽는다 (config 평문 금지).
+"""시크릿 해석 — KIS 키는 macOS 키체인에서만 읽는다 (config 평문 금지).
 
 선례: modules/notifier.py(텔레그램 토큰).
 KIS는 app_key·app_secret이 쌍이므로 항목 하나에 담는다
@@ -6,22 +6,16 @@ KIS는 app_key·app_secret이 쌍이므로 항목 하나에 담는다
 
 등록 (사람이 한다):
     security add-generic-password -U -s wst-kis -a "<APP_KEY>" -w "<APP_SECRET>"
-    security add-generic-password -U -s wst-anthropic -a sjbossa -w "<API_KEY>"
+
+AI 본문은 구독 기반 Claude CLI 로 만든다(modules/reporter.py). CLI 는 자기
+로그인을 쓰므로 여기서 AI API 키를 읽지 않는다 — 2026-12-04 종량제 API 키가
+결제 실패 뒤 무효가 되어 본문 없이 발행된 뒤 API 경로를 없앴다.
 """
 import copy
 import re
 import subprocess
 
 KIS_SERVICE = "wst-kis"
-
-# reporter._call_ai가 분기하는 provider와 1:1. 선언된 provider의 키만 해석한다
-# — 고정 목록으로 걸면 provider를 바꾸는 순간 부팅이 막힌다.
-AI_SERVICES = {
-    "anthropic": "wst-anthropic",
-    "openai": "wst-openai",
-    "google": "wst-google",
-}
-AI_ACCOUNT = "sjbossa"
 
 
 def _find(service: str, *, with_password: bool) -> subprocess.CompletedProcess:
@@ -46,26 +40,10 @@ def get_kis_credentials(service: str = KIS_SERVICE) -> tuple[str, str]:
     return m.group(1), pw.stdout.strip()
 
 
-def get_ai_api_key(provider: str) -> str:
-    """선언된 provider에 해당하는 키체인 항목에서 API 키를 읽는다."""
-    service = AI_SERVICES.get(provider.lower())
-    if service is None:
-        raise RuntimeError(
-            f"알 수 없는 AI provider: {provider} (지원: {', '.join(sorted(AI_SERVICES))})")
-    r = _find(service, with_password=True)
-    key = r.stdout.strip()
-    if r.returncode != 0 or not key:
-        raise RuntimeError(_hint(service, AI_ACCOUNT))
-    return key
-
-
 def resolve(config: dict) -> dict:
     """config에 키체인 시크릿을 주입한 새 dict를 돌려준다 (원본 불변)."""
     out = copy.deepcopy(config)
     app_key, app_secret = get_kis_credentials()
     out.setdefault("kis", {})["app_key"] = app_key
     out["kis"]["app_secret"] = app_secret
-
-    ai = out.setdefault("ai", {})
-    ai["api_key"] = get_ai_api_key(ai.get("provider", "anthropic"))
     return out

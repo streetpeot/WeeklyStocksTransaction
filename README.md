@@ -38,7 +38,7 @@
 | 데이터 수집 | 네이버 증권 JSON API(m.stock.naver.com), fchart 비공식 API, KIS REST API(지수·전종목/ETF 수급·휴장일) |
 | 비동기 | aiohttp + asyncio (fchart 4,224개 종목 동시 수집) |
 | DB | SQLite (4개 테이블, 52주 이력) |
-| AI | Anthropic Claude API (claude-sonnet-4-6) |
+| AI | Claude CLI `claude -p` (구독 로그인, 기본 opus) |
 | 스케줄링 | macOS launchd (권장) 또는 APScheduler |
 
 ### 파이프라인 구조
@@ -49,7 +49,8 @@
 [3] database.py     SQLite UPSERT → DB 이력 기반 다기간 누적 보강
 [4] exporter.py     Excel 5탭 저장
 [5] visualizer.py   차트 PNG 6종
-[6] reporter.py     Claude API 3회 분할 호출 + ETF 수급 섹션 결정적 삽입 → Markdown 보고서
+[6] reporter.py     Claude CLI 3회 분할 호출 + ETF 수급 섹션 결정적 삽입 → Markdown 보고서
+    quality.py      발행 전 점검(수급 수집률·지수·본문 파트) — 문제 있으면 발행 보류 + DM
 [7] publisher.py    볼트 반입 + PDF + 텔레그램 (공유용=채널 / 개인용=볼트·DM, 워치리스트 섹션)
 ```
 
@@ -62,7 +63,7 @@
 - macOS (AppleGothic 한글 폰트 필요)
 - Python 3.11+
 - KIS (한국투자증권) Developers API Key
-- Anthropic API Key
+- Claude Code CLI(`~/.local/bin/claude`)에 구독 계정으로 로그인된 상태
 
 ### 설치
 
@@ -84,7 +85,7 @@ pip install -r requirements.txt
 
 `config.yaml.example`을 `config.yaml`로 복사해 설정을 입력합니다. (`config.yaml*`은 `.gitignore`에 등록되어 있어 git에 커밋되지 않습니다.)
 
-> ⚠️ **API 키는 `config.yaml`에 쓰지 않습니다.** KIS·AI 키는 macOS 키체인에서만 읽습니다(아래 §키 등록). 평문으로 넣어도 무시되며, 키체인에 없으면 등록 명령을 안내하는 예외를 던지고 종료합니다.
+> ⚠️ **API 키는 `config.yaml`에 쓰지 않습니다.** KIS 키는 macOS 키체인에서만 읽습니다(아래 §키 등록). 평문으로 넣어도 무시되며, 키체인에 없으면 등록 명령을 안내하는 예외를 던지고 종료합니다.
 
 ```yaml
 kis:
@@ -92,10 +93,11 @@ kis:
   account_no: "XXXXXXXX-01"            # 계좌번호 (형식: 8자리-01)
 
 ai:
-  provider: "anthropic"                # anthropic / openai / google
-  model: "claude-sonnet-4-6"
-  # api_key 는 키체인 wst-<provider> 에서 읽는다 — 여기 쓰지 않는다
-  max_tokens: 8192                     # claude-sonnet-4-6 최대 출력 토큰
+  # 본문은 구독 기반 Claude CLI(`claude -p`)로 만든다 — API 키가 필요 없다
+  model: "opus"                        # claude --model 별칭 (sonnet / opus / fable)
+  effort: "high"                       # claude --effort
+  timeout_sec: 1200                    # 파트 1회 호출 제한 시간
+  claude_bin: "~/.local/bin/claude"    # launchd PATH 에 없으므로 절대 경로
 
 schedule:
   day_of_week: "fri"                   # 매주 금요일
@@ -121,22 +123,20 @@ publish:
   watchlist_path: "/path/to/obsidian-vault/wiki/topics/개인/워치리스트.md"  # 개인용 워치리스트(6자리 티커 표); 비우면 공유용만 발행
 ```
 
-### KIS·AI 키 등록 (키체인)
+### KIS 키 등록 (키체인)
 
-KIS·Anthropic 키는 `config.yaml`이 아닌 macOS 키체인에서 읽는다(평문 시크릿 금지). KIS는 `app_key`·`app_secret`이 쌍으로 발급되므로 **항목 하나**에 담는다(계정=app_key, 비밀번호=app_secret).
+KIS 키는 `config.yaml`이 아닌 macOS 키체인에서 읽는다(평문 시크릿 금지). KIS는 `app_key`·`app_secret`이 쌍으로 발급되므로 **항목 하나**에 담는다(계정=app_key, 비밀번호=app_secret).
 
 ```bash
 security add-generic-password -U -s wst-kis       -a "<APP_KEY>" -w "<APP_SECRET>"
-security add-generic-password -U -s wst-anthropic -a sjbossa     -w "<API_KEY>"
 ```
 
-`ai.provider`를 바꾸면 서비스명도 따라 바뀐다(`wst-openai` · `wst-google`). **선언된 provider의 키만** 요구하므로 쓰지 않는 provider의 키는 등록할 필요가 없다.
+AI 본문은 2026-12-06 부터 구독 기반 Claude CLI 로 만든다. 종량제 Anthropic API 키(`wst-anthropic`)는 더 이상 읽지 않는다 — 12/4 보고서가 결제 실패로 무효가 된 API 키 때문에 본문 없이 발행된 뒤 옮겼다.
 
 `modules/secrets.py`가 `security find-generic-password`로 조회해 `load_config()` 시점에 주입하며, 키체인에 없으면 위 명령을 안내하는 예외를 던진다. 등록 확인(값 미출력):
 
 ```bash
 security find-generic-password -s wst-kis       -w >/dev/null 2>&1 && echo "wst-kis OK"
-security find-generic-password -s wst-anthropic -w >/dev/null 2>&1 && echo "wst-anthropic OK"
 ```
 
 #### KIS API 발급

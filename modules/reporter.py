@@ -1,14 +1,21 @@
 """
-reporter.py - AI 보고서 자동 생성 모듈 (claude-sonnet-4-6)
-Markdown 파일로 주간 자금동향 보고서 저장 (3회 분할 API 호출)
+reporter.py - AI 보고서 자동 생성 모듈 (구독 기반 Claude CLI)
+Markdown 파일로 주간 자금동향 보고서 저장 (3회 분할 `claude -p` 호출)
 
 섹션 분할:
-  파트1 (API 호출 1): ## 1. 이번 주 시장 요약  +  ## 2. 외국인 자금 동향
-  파트2 (API 호출 2): ## 3. 기관 자금 동향    +  ## 4. 섹터 로테이션 분석
-  파트3 (API 호출 3): ## 5. 시가총액 집중도   +  ## 6. 개인 투자자 동향  +  ## 7. 투자 시사점
+  파트1 (호출 1): ## 1. 이번 주 시장 요약  +  ## 2. 외국인 자금 동향
+  파트2 (호출 2): ## 3. 기관 자금 동향    +  ## 4. 섹터 로테이션 분석
+  파트3 (호출 3): ## 5. 시가총액 집중도   +  ## 6. 개인 투자자 동향  +  ## 7. 투자 시사점
+
+2026-12-06: Anthropic API(종량제) 호출을 없애고 Claude CLI(구독)로 옮겼다.
+12/4 주간 보고서가 API 401(결제 실패 뒤 키 무효화)로 본문 없이 발행됐기 때문이다.
 """
 
+import json
 import logging
+import os
+import subprocess
+import tempfile
 from pathlib import Path
 
 import pandas as pd
@@ -473,49 +480,91 @@ def _build_prompt_part3(ctx: dict) -> str:
 # AI 호출
 # ─────────────────────────────────────────
 
-def _call_anthropic(prompt: str, model: str, api_key: str, max_tokens: int = 8192) -> str:
-    import anthropic
-    client = anthropic.Anthropic(api_key=api_key, timeout=300.0, max_retries=2)
-    message = client.messages.create(
-        model=model,
-        max_tokens=max_tokens,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return message.content[0].text
+# 호출 방식은 MacroInterpreter(llm_engines.py)를 따른다: 프롬프트는 stdin,
+# `--tools ""` 로 도구 차단, `--safe-mode` 로 CLAUDE.md·스킬·플러그인·훅 제외,
+# `--no-session-persistence` 로 ~/.claude/projects 에 대화록을 남기지 않는다.
+# `--system-prompt` 는 Claude Code 의 코딩 에이전트용 기본 프롬프트를 대신한다.
+_CLAUDE_FLAGS = (
+    "--tools", "", "--safe-mode", "--strict-mcp-config",
+    "--no-session-persistence", "--output-format", "json",
+)
+_SYSTEM_PROMPT = (
+    "당신은 한국 증시의 주간 자금동향 보고서를 쓰는 애널리스트다. "
+    "사용자가 요청한 마크다운 본문만 출력한다. 인사말·서두·맺음말은 쓰지 않는다."
+)
+# CLI 가 시작하고 자기 로그인(~/.claude, 키체인)을 찾는 데 필요한 것만 넘긴다.
+# ANTHROPIC_API_KEY 가 넘어가면 CLI 가 구독 대신 종량제 API 로 과금되고,
+# CLAUDE* 는 부모 Claude Code 세션을 가리키므로 자식에게 넘기지 않는다.
+_ENV_KEEP = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR",
+    "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+})
+_DEFAULT_CLAUDE_BIN = "~/.local/bin/claude"  # launchd PATH 에는 없다 — 절대 경로로 부른다
+_DEFAULT_TIMEOUT = 1200
 
 
-def _call_openai(prompt: str, model: str, api_key: str, max_tokens: int = 8192) -> str:
-    import openai
-    client = openai.OpenAI(api_key=api_key)
-    resp = client.chat.completions.create(
-        model=model,
-        max_tokens=max_tokens,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return resp.choices[0].message.content
+class ClaudeCLIError(RuntimeError):
+    """claude -p 호출 실패 — 원인 문구를 담는다."""
 
 
-def _call_google(prompt: str, model: str, api_key: str, max_tokens: int = 8192) -> str:
-    import google.generativeai as genai
-    genai.configure(api_key=api_key)
-    m = genai.GenerativeModel(model)
-    resp = m.generate_content(
-        prompt,
-        generation_config={"max_output_tokens": max_tokens},
-    )
-    return resp.text
+class ReportIncomplete(RuntimeError):
+    """본문 파트가 하나라도 실패한 보고서. 파일은 저장했지만 발행하면 안 된다."""
+
+    def __init__(self, path: str, failures: list[str]):
+        self.path = path
+        self.failures = failures
+        super().__init__(f"보고서 본문 {len(failures)}개 파트 실패: " + " / ".join(failures))
 
 
-def _call_ai(prompt: str, provider: str, model: str, api_key: str, max_tokens: int) -> str:
-    """AI 제공자별 호출 디스패처"""
-    if provider == "anthropic":
-        return _call_anthropic(prompt, model, api_key, max_tokens)
-    elif provider == "openai":
-        return _call_openai(prompt, model, api_key, max_tokens)
-    elif provider == "google":
-        return _call_google(prompt, model, api_key, max_tokens)
-    else:
-        raise ValueError(f"알 수 없는 AI 제공자: {provider}")
+def _claude_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k in _ENV_KEEP}
+    env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    return env
+
+
+def _call_claude_cli(prompt: str, ai_cfg: dict) -> str:
+    """구독 로그인으로 `claude -p` 를 한 번 실행하고 본문 텍스트를 돌려준다."""
+    claude_bin = str(Path(ai_cfg.get("claude_bin", _DEFAULT_CLAUDE_BIN)).expanduser())
+    model = ai_cfg.get("model", "opus")
+    timeout = int(ai_cfg.get("timeout_sec", _DEFAULT_TIMEOUT))
+    argv = [claude_bin, "-p", "--model", model]
+    if ai_cfg.get("effort"):
+        argv += ["--effort", str(ai_cfg["effort"])]
+    argv += ["--system-prompt", _SYSTEM_PROMPT, *_CLAUDE_FLAGS]
+
+    try:
+        # cwd 를 빈 임시 폴더로 — 작업 폴더의 파일·설정이 끼어들 여지를 없앤다
+        with tempfile.TemporaryDirectory(prefix="wst-claude-") as cwd:
+            r = subprocess.run(argv, input=prompt, capture_output=True, text=True,
+                               timeout=timeout, env=_claude_env(), cwd=cwd)
+    except subprocess.TimeoutExpired:
+        raise ClaudeCLIError(f"claude -p 시간 초과 ({timeout}초)") from None
+    except FileNotFoundError:
+        raise ClaudeCLIError(f"claude 실행 파일 없음: {claude_bin}") from None
+
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout or "").strip()[-500:]
+        # 사용량 한도 등은 stdout JSON 의 result 에 담겨 rc!=0 으로 끝나기도 한다
+        try:
+            detail = json.loads(r.stdout).get("result") or detail
+        except (ValueError, AttributeError):
+            pass
+        raise ClaudeCLIError(f"claude -p 종료 코드 {r.returncode}: {detail}")
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        raise ClaudeCLIError(f"claude -p 출력이 JSON 이 아님: {r.stdout.strip()[:200]!r}") from None
+
+    result = d.get("result") or ""
+    if d.get("is_error"):
+        raise ClaudeCLIError(f"claude -p 오류 응답: {str(result)[:500]}")
+    if d.get("subtype") != "success":
+        raise ClaudeCLIError(f"claude -p 실패 ({d.get('subtype')}): {str(result)[:300]}")
+    if d.get("stop_reason") == "max_tokens":
+        raise ClaudeCLIError("claude -p 출력이 max_tokens 에서 잘림")
+    if not str(result).strip():
+        raise ClaudeCLIError("claude -p 빈 응답")
+    return str(result)
 
 
 # ─────────────────────────────────────────
@@ -549,7 +598,7 @@ def _append_etf_section(report_text: str, processed: dict) -> str:
 
 
 # ─────────────────────────────────────────
-# 보고서 생성 (3회 분할 API 호출)
+# 보고서 생성 (3회 분할 Claude CLI 호출)
 # ─────────────────────────────────────────
 
 def generate_report(
@@ -561,17 +610,14 @@ def generate_report(
     """AI 보고서 생성 및 저장 (파트1~3 분할 호출 후 합산)"""
     base_date = processed.get("base_date", "")
     ai_cfg = config.get("ai", {})
-    provider = ai_cfg.get("provider", "anthropic").lower()
-    model = ai_cfg.get("model", "claude-sonnet-4-6")
-    api_key = ai_cfg.get("api_key", "")
-    max_tokens = int(ai_cfg.get("max_tokens", 8192))
 
     report_dir = Path(config.get("output", {}).get("report_dir", "./data"))
     report_dir.mkdir(parents=True, exist_ok=True)
     prefix = config.get("output", {}).get("report_prefix", "주가자금동향")
     filepath = report_dir / f"{prefix}_{base_date}.md"
 
-    logger.info(f"AI 보고서 생성 중... (provider={provider}, model={model}, max_tokens={max_tokens})")
+    logger.info(f"AI 보고서 생성 중... (Claude CLI, model={ai_cfg.get('model', 'opus')}, "
+                f"effort={ai_cfg.get('effort', '-')})")
 
     # 공유 데이터 컨텍스트 구성 (1회)
     ctx = _build_data_context(processed, chart_paths, rotation_data)
@@ -603,14 +649,16 @@ def generate_report(
     ]
 
     sections = []
+    failures = []
     for idx, (part_name, prompt) in enumerate(parts):
         logger.info(f"  {part_name} 생성 중...")
         try:
-            text = _call_ai(prompt, provider, model, api_key, max_tokens)
+            text = _call_claude_cli(prompt, ai_cfg)
             text = text.strip()
             logger.info(f"  {part_name} 완료 ({len(text):,}자)")
         except Exception as e:
             logger.error(f"  {part_name} AI 호출 실패: {e}")
+            failures.append(f"{part_name} 실패: {e}")
             text = f"<!-- {part_name} 생성 실패: {e} -->\n"
 
         # 결정론적 차트 삽입 (AI 출력 길이와 무관하게 항상 포함)
@@ -645,4 +693,7 @@ def generate_report(
         f.write(report_text)
 
     logger.info(f"보고서 저장 완료: {filepath} ({len(report_text):,}자)")
+    if failures:
+        # 파일은 점검·재실행 비교용으로 남기고, 발행 여부는 호출자가 막는다
+        raise ReportIncomplete(str(filepath), failures)
     return str(filepath)
