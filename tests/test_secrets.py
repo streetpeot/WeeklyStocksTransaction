@@ -27,39 +27,18 @@ def test_get_kis_credentials_raises_with_registration_hint_when_missing():
         assert "wst-kis" in str(ei.value)
 
 
-def test_get_ai_api_key_uses_service_named_for_provider():
-    with mock.patch.object(secrets.subprocess, "run",
-                           return_value=_kc(stdout="ANTHROPICKEY\n")) as run:
-        assert secrets.get_ai_api_key("anthropic") == "ANTHROPICKEY"
-        assert "wst-anthropic" in run.call_args[0][0]
-
-
-def test_get_ai_api_key_rejects_unknown_provider():
-    with pytest.raises(RuntimeError) as ei:
-        secrets.get_ai_api_key("nosuchprovider")
-    assert "nosuchprovider" in str(ei.value)
-
-
-def test_resolve_injects_kis_and_declared_provider_key():
-    config = {"kis": {"account_no": "123"}, "ai": {"provider": "anthropic"}}
+def test_resolve_injects_kis_only():
+    """AI 본문은 구독 기반 Claude CLI 로 만든다 — AI API 키를 읽지 않는다 (2026-12-06)."""
+    config = {"kis": {"account_no": "123"}, "ai": {"model": "opus"}}
     with mock.patch.object(secrets, "get_kis_credentials", return_value=("K", "S")), \
-         mock.patch.object(secrets, "get_ai_api_key", return_value="A") as ai:
+         mock.patch.object(secrets.subprocess, "run") as run:
         out = secrets.resolve(config)
     assert out["kis"]["app_key"] == "K"
     assert out["kis"]["app_secret"] == "S"
-    assert out["ai"]["api_key"] == "A"
-    assert ai.call_args[0][0] == "anthropic"
     assert out["kis"]["account_no"] == "123"
-
-
-def test_resolve_asks_only_for_the_declared_provider():
-    """provider를 바꿔도 다른 provider의 키를 요구하지 않는다."""
-    config = {"kis": {}, "ai": {"provider": "openai"}}
-    with mock.patch.object(secrets, "get_kis_credentials", return_value=("K", "S")), \
-         mock.patch.object(secrets, "get_ai_api_key", return_value="O") as ai:
-        secrets.resolve(config)
-    assert ai.call_count == 1
-    assert ai.call_args[0][0] == "openai"
+    assert "api_key" not in out["ai"]
+    run.assert_not_called()
+    assert not hasattr(secrets, "get_ai_api_key")
 
 
 def test_load_config_resolves_secrets_from_keychain(tmp_path):
@@ -67,31 +46,25 @@ def test_load_config_resolves_secrets_from_keychain(tmp_path):
     import main
 
     cfg = tmp_path / "config.yaml"
-    cfg.write_text("kis:\n  account_no: '123'\nai:\n  provider: anthropic\n", encoding="utf-8")
-    with mock.patch.object(secrets, "get_kis_credentials", return_value=("K", "S")), \
-         mock.patch.object(secrets, "get_ai_api_key", return_value="A"):
+    cfg.write_text("kis:\n  account_no: '123'\nai:\n  model: opus\n", encoding="utf-8")
+    with mock.patch.object(secrets, "get_kis_credentials", return_value=("K", "S")):
         out = main.load_config(str(cfg))
     assert out["kis"]["app_key"] == "K"
     assert out["kis"]["app_secret"] == "S"
-    assert out["ai"]["api_key"] == "A"
 
 
 def test_regen_report_load_config_resolves_secrets_too(tmp_path):
-    """regen_report는 reporter.generate_report를 호출하므로 AI 키가 필요하다."""
     import regen_report
 
     cfg = tmp_path / "config.yaml"
-    cfg.write_text("kis: {}\nai:\n  provider: anthropic\n", encoding="utf-8")
-    with mock.patch.object(secrets, "get_kis_credentials", return_value=("K", "S")), \
-         mock.patch.object(secrets, "get_ai_api_key", return_value="A"):
+    cfg.write_text("kis: {}\nai:\n  model: opus\n", encoding="utf-8")
+    with mock.patch.object(secrets, "get_kis_credentials", return_value=("K", "S")):
         out = regen_report.load_config(str(cfg))
-    assert out["ai"]["api_key"] == "A"
+    assert out["kis"]["app_key"] == "K"
 
 
 def test_resolve_does_not_mutate_caller_config():
-    config = {"kis": {}, "ai": {"provider": "anthropic"}}
-    with mock.patch.object(secrets, "get_kis_credentials", return_value=("K", "S")), \
-         mock.patch.object(secrets, "get_ai_api_key", return_value="A"):
+    config = {"kis": {}, "ai": {"model": "opus"}}
+    with mock.patch.object(secrets, "get_kis_credentials", return_value=("K", "S")):
         secrets.resolve(config)
     assert "app_key" not in config["kis"]
-    assert "api_key" not in config["ai"]

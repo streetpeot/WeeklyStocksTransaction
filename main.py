@@ -191,9 +191,15 @@ def run_pipeline(config: dict, midweek: bool = False):
         if not sec_hist.empty:
             rotation_data[market] = detect_rotation(sec_hist)
 
-    # [6] AI 보고서 생성
-    logger.info("[6/6] AI 보고서 생성 (claude-sonnet-4-6)...")
-    report_path = reporter.generate_report(processed, chart_paths, rotation_data, config)
+    # [6] AI 보고서 생성 (구독 기반 Claude CLI)
+    logger.info(f"[6/6] AI 보고서 생성 (Claude CLI, {config.get('ai', {}).get('model', 'opus')})...")
+    from modules import quality
+    issues = quality.check_data(processed)
+    try:
+        report_path = reporter.generate_report(processed, chart_paths, rotation_data, config)
+    except reporter.ReportIncomplete as e:
+        report_path = e.path
+        issues += e.failures
     logger.info(f"  → {report_path}")
 
     logger.info("=" * 60)
@@ -211,16 +217,40 @@ def run_pipeline(config: dict, midweek: bool = False):
     except Exception:
         logger.exception("개인용 보고서 생성 실패 (공유용만 발행)")
 
-    # [7] 발행 — 볼트 반입·PDF·텔레그램. 실패해도 파이프라인은 성공으로 끝낸다.
-    if config.get("publish") and not midweek:
-        try:
-            from modules import publisher
-            publisher.publish(config, report_path, personal_path=personal_path,
-                              private_pdf=("--private-pdf" in sys.argv))
-        except Exception:
-            logging.exception("발행 단계 예외 (파이프라인은 계속)")
-    elif midweek and config.get("publish"):
-        logging.info("중간 실행(midweek) — 발행 단계 생략")
+    # [7] 발행 — 품질 문제가 있으면 보류한다(PublishBlocked).
+    _publish_gate(issues, config, report_path, personal_path, midweek=midweek)
+
+
+class PublishBlocked(RuntimeError):
+    """산출물은 만들었지만 품질 문제로 채널 발행을 보류했다."""
+
+    def __init__(self, issues: list[str]):
+        self.issues = list(issues)
+        super().__init__("발행 보류: " + " / ".join(self.issues))
+
+
+def _publish_gate(issues: list, config: dict, report_path, personal_path, *, midweek: bool):
+    """품질 문제가 없을 때만 발행한다. 발행 자체의 실패는 파이프라인을 멈추지 않는다.
+
+    2026-12-04 에는 AI 본문 3파트 실패와 KOSPI 수급 누락에도 발행됐다 —
+    실패를 HTML 주석으로 바꾸고 결과를 검사하지 않았기 때문이다.
+    """
+    for issue in issues:
+        logger.error(f"품질 문제: {issue}")
+    if midweek:
+        if config.get("publish"):
+            logger.info("중간 실행(midweek) — 발행 단계 생략")
+        return
+    if not config.get("publish"):
+        return
+    if issues:
+        raise PublishBlocked(issues)
+    try:
+        from modules import publisher
+        publisher.publish(config, report_path, personal_path=personal_path,
+                          private_pdf=("--private-pdf" in sys.argv))
+    except Exception:
+        logging.exception("발행 단계 예외 (파이프라인은 계속)")
 
 
 def run_with_failure_notice(config: dict, midweek: bool = False):
@@ -232,6 +262,20 @@ def run_with_failure_notice(config: dict, midweek: bool = False):
     """
     try:
         run_pipeline(config, midweek=midweek)
+    except PublishBlocked as e:
+        logger.error(str(e))
+        if "--private-pdf" not in sys.argv and config.get("publish"):
+            try:
+                from modules import notifier
+                reasons = "\n".join(f"- {i[:200]}" for i in e.issues)
+                notifier.send_message(
+                    config["publish"]["notify_chat_id"],
+                    "⚠️ WST 발행 보류 — 보고서·엑셀은 로컬에 생성됨, 채널 발행 안 함\n"
+                    f"{reasons}\n"
+                    "원인 해소 뒤 재실행: main.py --run-now")
+            except Exception:
+                logger.exception("발행 보류 통지 전송 실패 (무시)")
+        raise
     except Exception as e:
         logger.exception("파이프라인 실패")
         # --private-pdf 는 텔레그램 발송 전면 금지 모드 — 실패 통지도 예외가 아니다
