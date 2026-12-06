@@ -32,6 +32,26 @@ logger = logging.getLogger(__name__)
 # DB 이력 기반 enrichment
 # ─────────────────────────────────────────
 
+def apply_weekly_index_change(db, week_date: str, market_info: dict) -> dict:
+    """market_info 의 지수에 주간등락(p)·주간등락률(%)을 채운다 (직전 주 DB 종가 대비).
+
+    DB weekly_market 의 weekly_pt_change·weekly_pct_change 열은 아무 코드도 쓰지 않는다 —
+    주간 등락은 항상 여기서 계산한다. regen_report.py 도 이 함수를 쓴다(빈 열을 읽어
+    재생성 보고서에만 「미산출」이 나왔다, 2026-12-06).
+    """
+    for market in ["KOSPI", "KOSDAQ"]:
+        idx = market_info.get(f"{market}_index") or {}
+        cur_close = idx.get("종가")
+        if not cur_close:
+            continue
+        prev_close = db.get_prev_index_close(market, week_date)
+        if prev_close:
+            idx["주간등락(p)"] = round(cur_close - prev_close, 2)
+            idx["주간등락률(%)"] = round((cur_close - prev_close) / prev_close * 100, 2)
+            market_info[f"{market}_index"] = idx
+    return market_info
+
+
 def _enrich_from_db(db, week_date: str, processed: dict) -> dict:
     """DB 이력을 이용해 processed dict 보강:
     - 주간 지수 등락 계산 (직전 주 종가 대비)
@@ -44,15 +64,7 @@ def _enrich_from_db(db, week_date: str, processed: dict) -> dict:
 
     # ── 주간 지수 등락 (직전 주 종가 대비) ──
     market_info = processed.get("market_info", {})
-    for market in ["KOSPI", "KOSDAQ"]:
-        idx = market_info.get(f"{market}_index", {})
-        cur_close = idx.get("종가")
-        if cur_close:
-            prev_close = db.get_prev_index_close(market, week_date)
-            if prev_close:
-                idx["주간등락(p)"] = round(cur_close - prev_close, 2)
-                idx["주간등락률(%)"] = round((cur_close - prev_close) / prev_close * 100, 2)
-                market_info[f"{market}_index"] = idx
+    apply_weekly_index_change(db, week_date, market_info)
 
     # ── 다기간 기관/외국인 매매 누적 ──
     # weekly_stock 이력 기준으로 가용 기간 판단 (첫 주 이후부터 2주 누적 가능)

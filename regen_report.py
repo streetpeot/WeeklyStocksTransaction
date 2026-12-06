@@ -111,8 +111,6 @@ def reconstruct_processed(xlsx_path: str, week_date: str, db) -> dict:
             ("index_close",      "종가"),
             ("daily_pt_change",  "전일대비"),
             ("daily_pct_change", "등락률"),
-            ("weekly_pt_change", "주간등락(p)"),
-            ("weekly_pct_change", "주간등락률(%)"),
         ]:
             val = r.get(src)
             if val is not None and pd.notna(val):
@@ -123,6 +121,9 @@ def reconstruct_processed(xlsx_path: str, week_date: str, db) -> dict:
         "KOSPI_index":  build_index_dict("KOSPI"),
         "KOSDAQ_index": build_index_dict("KOSDAQ"),
     }
+    # 주간 등락은 DB 열(항상 비어 있음)이 아니라 정기 실행과 같은 함수로 계산한다.
+    from main import apply_weekly_index_change
+    apply_weekly_index_change(db, week_date, market_info)
 
     return {
         "base_date":          week_date,
