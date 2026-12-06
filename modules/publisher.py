@@ -103,7 +103,8 @@ def _base_date_from(report_path: Path) -> str:
 
 
 def publish(config: dict, report_path, *, personal_path=None, to_dm: bool = False,
-            dry_run: bool = False, private_pdf: bool = False) -> list[str]:
+            dry_run: bool = False, private_pdf: bool = False,
+            republish: bool = False) -> list[str]:
     """발행 파이프라인 오케스트레이션: 볼트 반입 → PDF 변환 → 텔레그램 전송.
 
     라우팅: 볼트·DM=개인용(없으면 볼트는 공유용), 채널=공유용.
@@ -120,6 +121,8 @@ def publish(config: dict, report_path, *, personal_path=None, to_dm: bool = Fals
         dry_run: True면 파이프라인 스킵
         private_pdf: True면 볼트 반입 후 PDF만 생성하고 텔레그램 전송은 전부 스킵,
             PDF 절대경로를 SENTINEL_PATH(<repo>/data/last_private_pdf.txt)에 기록한다.
+        republish: True면 볼트에 같은 주 문서가 있어도 덮어쓴다(vault_ingest --force).
+            main.py --republish 로만 켠다 — 정기 실행은 덮어쓰지 않는다(2026-12-06 결정).
 
     Returns:
         에러 메시지 리스트 (성공 시 빈 리스트)
@@ -145,17 +148,21 @@ def publish(config: dict, report_path, *, personal_path=None, to_dm: bool = Fals
 
     # ① 볼트 반입 (독립 — 실패해도 계속) — 개인용 우선, 없으면 공유용
     try:
-        r = subprocess.run(
-            [sys.executable, pub["vault_ingest"],
-             "--doc-type", "수급동향", "--file", str(ingest_src),
-             "--dest-name", name, "--assets", chart_glob],
-            capture_output=True, text=True, timeout=600)
+        cmd = [sys.executable, pub["vault_ingest"],
+               "--doc-type", "수급동향", "--file", str(ingest_src),
+               "--dest-name", name, "--assets", chart_glob]
+        if republish:
+            cmd.append("--force")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         if r.returncode == 2 and "반입 완료" in r.stdout:
             warnings.append(
                 "볼트 전체 lint 경고 — 반입 파일과 무관할 수 있음(볼트 전수 검사): "
                 f"{r.stderr.strip()[-300:]}")
         elif r.returncode != 0:
-            errors.append(f"볼트 반입 실패: {r.stderr.strip()[-300:]}")
+            msg = f"볼트 반입 실패: {r.stderr.strip()[-300:]}"
+            if "이미 존재" in r.stderr:
+                msg += " — 같은 주 재발행이면 main.py --run-now --republish 로 다시 실행"
+            errors.append(msg)
     except Exception as e:
         errors.append(f"볼트 반입 실행 실패: {e}")
 
