@@ -424,6 +424,30 @@ def collect_kis_market_info(kis: KISClient) -> dict:
     return info
 
 
+def refill_missing_index(kis: KISClient, info: dict) -> dict:
+    """종가가 비어 있는 지수만 한 번 더 조회해 채운다 (이미 있는 값은 건드리지 않는다).
+
+    지수는 수급보다 먼저 조회하므로, KIS 일시 장애 때 수급은 재시도로 회복돼도
+    지수만 비는 일이 생긴다(2026-12-04). 수급 수집이 끝난 뒤 부른다.
+    """
+    out = dict(info or {})
+    missing = [m for m in ("KOSPI", "KOSDAQ")
+               if not (out.get(f"{m}_index") or {}).get("종가")]
+    if not missing:
+        return out
+    logger.warning(f"KIS 지수 종가 없음({', '.join(missing)}) → 재조회")
+    try:
+        fresh = collect_kis_market_info(kis)
+    except Exception as e:
+        logger.error(f"KIS 지수 재조회 실패: {e}")
+        return out
+    for m in missing:
+        if (fresh.get(f"{m}_index") or {}).get("종가"):
+            out[f"{m}_index"] = fresh[f"{m}_index"]
+            logger.info(f"KIS 지수 재조회로 회복: {m}")
+    return out
+
+
 def collect_kis_pbr_for_top(kis: KISClient, tickers: list[str],
                              market_code: str = "J", limit: int = 200) -> pd.DataFrame:
     """상위 N개 종목의 PBR, 배당수익률 KIS API로 조회"""
@@ -742,33 +766,79 @@ def _sum_kis_flows(rows: list[dict], fromdate: str, todate: str,
     return out
 
 
+# KIS 일시 장애 대비 재시도 (2026-12-06 사용자 결정: 10분 대기 후 최대 3회).
+# 12-04 에는 KIS 9443 이 20:00~20:27 접속 불가라 시총순 앞쪽 155종목이 빠졌다.
+# 본 수집이 20:37 쯤 끝났으므로 그 뒤 실패 종목만 다시 조회하면 복구된다.
+KIS_FLOW_RETRY_ROUNDS = 3
+KIS_FLOW_RETRY_WAIT_SEC = 600
+# 재시도 회차 첫 N종목이 연달아 실패하면 아직 장애 중으로 보고 그 회차를 끝낸다.
+# 접속 불가 때는 종목당 타임아웃(10~15초)이 걸려 전부 두드리면 회차마다 수십 분이 든다.
+KIS_FLOW_RETRY_PROBE = 10
+
+
+def _fetch_flows_pass(kis: KISClient, targets: list[tuple[str, str]], fromdate: str,
+                      todate: str, delay: float, probe: Optional[int] = None):
+    """targets [(시장, 티커)] 를 한 바퀴 조회한다 → (records, 실패한 targets).
+
+    probe 가 있으면 첫 probe 종목이 연달아 실패할 때 남은 종목을 조회하지 않고
+    실패로 돌려준다.
+    """
+    records, failed = [], []
+    seen = {}
+    any_ok = False
+    for n, (market, ticker) in enumerate(targets):
+        if probe and not any_ok and len(failed) >= probe:
+            failed.extend(targets[n:])
+            break
+        try:
+            flows = _sum_kis_flows(fetch_kis_investor_daily(kis, ticker), fromdate, todate)
+            any_ok = True
+            if flows is not None:
+                records.append({"티커": ticker, "시장": market, **flows})
+        except Exception as e:
+            failed.append((market, ticker))
+            logger.debug(f"KIS 수급 조회 실패 ({ticker}): {e}")
+        seen[market] = seen.get(market, 0) + 1
+        if probe is None and seen[market] % 500 == 0:
+            logger.info(f"KIS 수급 수집 ({market}): {seen[market]}개 조회")
+        time.sleep(delay)
+    return records, failed
+
+
 def crawl_kis_investor_flows(kis: KISClient, tickers_by_market: dict, fromdate: str,
-                             todate: str, delay: float = 0.12) -> pd.DataFrame:
+                             todate: str, delay: float = 0.12,
+                             retry_rounds: int = KIS_FLOW_RETRY_ROUNDS,
+                             retry_wait: float = KIS_FLOW_RETRY_WAIT_SEC,
+                             retry_probe: int = KIS_FLOW_RETRY_PROBE) -> pd.DataFrame:
     """전종목 기관·외국인 주간 순매수(거래대금, 억원) — 종목당 1콜.
 
     Returns: DataFrame [티커, 시장, 1주기관매매, 1주외국인매매]
     Raises: RuntimeError (빈 결과) — 호출자가 폴백을 결정한다.
-    개별 종목 실패는 건너뛴다. delay 0.12초 ≈ 초당 8콜 (KIS 실전 한도는 초당 20콜).
+    개별 종목 실패는 본 수집 뒤 retry_wait 초 쉬고 최대 retry_rounds 회 다시 조회한다.
+    delay 0.12초 ≈ 초당 8콜 (KIS 실전 한도는 초당 20콜).
     """
-    records = []
-    failed = 0
-    for market, tickers in tickers_by_market.items():
-        for i, ticker in enumerate(tickers):
-            try:
-                flows = _sum_kis_flows(fetch_kis_investor_daily(kis, ticker), fromdate, todate)
-                if flows is not None:
-                    records.append({"티커": ticker, "시장": market, **flows})
-            except Exception as e:
-                failed += 1
-                logger.debug(f"KIS 수급 조회 실패 ({ticker}): {e}")
-            if (i + 1) % 500 == 0:
-                logger.info(f"KIS 수급 수집 ({market}): {i + 1}/{len(tickers)}")
-            time.sleep(delay)
+    targets = [(m, t) for m, tickers in tickers_by_market.items() for t in tickers]
+    records, failed = _fetch_flows_pass(kis, targets, fromdate, todate, delay)
+    first_failed = len(failed)
+
+    for rnd in range(1, retry_rounds + 1):
+        if not failed:
+            break
+        logger.warning(f"KIS 수급 조회 실패 {len(failed)}건 → {retry_wait:.0f}초 뒤 재시도 "
+                       f"({rnd}/{retry_rounds})")
+        time.sleep(retry_wait)
+        got, failed = _fetch_flows_pass(kis, failed, fromdate, todate, delay,
+                                        probe=retry_probe)
+        records.extend(got)
+        logger.info(f"KIS 수급 재시도 {rnd}회차: {len(got)}건 회복, 남은 실패 {len(failed)}건")
 
     if not records:
-        raise RuntimeError(f"KIS 전종목 수급 빈 응답 ({fromdate}~{todate}, 실패 {failed}건)")
+        raise RuntimeError(f"KIS 전종목 수급 빈 응답 ({fromdate}~{todate}, 실패 {len(failed)}건)")
     result = pd.DataFrame(records, columns=["티커", "시장", "1주기관매매", "1주외국인매매"])
-    logger.info(f"KIS 전종목 수급 수집 완료: {len(result)}개 종목 (실패 {failed}건)")
+    msg = f"KIS 전종목 수급 수집 완료: {len(result)}개 종목 (실패 {len(failed)}건"
+    if first_failed:
+        msg += f", 본 수집 실패 {first_failed}건 중 {first_failed - len(failed)}건 재시도로 회복"
+    logger.info(msg + ")")
     return result
 
 
@@ -950,6 +1020,9 @@ def collect_all(config: dict, midweek: bool = False) -> dict:
         logger.warning(f"KIS 전종목 수급 실패({e}) → Naver 상위200 폴백")
         result["investor_flows"] = pd.DataFrame()
         result["flow_source"] = "naver"
+
+    # 지수가 비었으면 수급 수집(재시도 포함)이 끝난 지금 한 번 더 조회한다.
+    result["market_info"] = refill_missing_index(kis, result.get("market_info") or {})
 
     # ── 5.6 KIS ETF 수급 (거래대금 상위 ETF, best-effort) ──
     try:

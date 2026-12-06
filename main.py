@@ -4,6 +4,7 @@ main.py - 진입점
   python main.py              # 스케줄러 모드 (레거시, launchd 사용 권장)
   python main.py --run-now    # 즉시 실행 (금요일 마감 기준 주간 보고서)
   python main.py --midweek    # 즉시 실행 (주중 WTD 중간 수급동향)
+  python main.py --run-now --republish  # 같은 주 재발행 (볼트 본 덮어쓰기)
 """
 
 import logging
@@ -248,7 +249,8 @@ def _publish_gate(issues: list, config: dict, report_path, personal_path, *, mid
     try:
         from modules import publisher
         publisher.publish(config, report_path, personal_path=personal_path,
-                          private_pdf=("--private-pdf" in sys.argv))
+                          private_pdf=("--private-pdf" in sys.argv),
+                          republish=("--republish" in sys.argv))
     except Exception:
         logging.exception("발행 단계 예외 (파이프라인은 계속)")
 
